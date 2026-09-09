@@ -1,0 +1,16 @@
+services:
+  web:
+    build: .
+    image: ${IMAGE_NAME:-tester-env-otter-wiki:dev}
+    container_name: ${CONTAINER_NAME:-tester-env-otter-wiki}
+    network_mode: bridge
+    ports:
+      - "${PORT:-18087}:80"
+    volumes:
+      - ${DATA_DIR:-./.tester-env/app-data}:/app-data
+    environment:
+      PUID: ${HOST_UID:-33}
+      PGID: ${HOST_GID:-33}
+    labels:
+      tester-env.app: otter-wiki
+      tester-env.run_id: ${RUN_ID:-default}

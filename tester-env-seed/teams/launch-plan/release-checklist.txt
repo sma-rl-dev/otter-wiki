@@ -1,0 +1,5 @@
+Northstar Q4 release checklist
+
+1. Confirm product documentation is published.
+2. Confirm support handoff owner and escalation path.
+3. Approve launch communications.

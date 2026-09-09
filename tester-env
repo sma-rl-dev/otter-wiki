@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUN_ID=default
+PORT=18087
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADMIN_EMAIL=admin@otterwiki.test
+ADMIN_PASSWORD=otterwiki-admin-123
+
+usage() {
+    cat <<'EOF'
+Usage: ./tester-env <deploy|seed|verify|reset|stop|status|logs|help> [--run-id ID] [--port PORT]
+
+deploy  Build source, start Otter Wiki, and create the deterministic admin.
+seed    Populate the Northstar product handbook pages and attachment.
+verify  Assert the deterministic seeded pages and attachment are served.
+reset   Remove this CLI's container and local durable state.
+stop    Stop this CLI's container while preserving state.
+status  Show the local URL when the container is running.
+logs    Tail the web-container logs.
+
+Credentials: admin@otterwiki.test / otterwiki-admin-123
+EOF
+}
+
+configure() {
+    [[ "$RUN_ID" =~ ^[a-z0-9_.-]+$ ]] || { echo "invalid run id" >&2; exit 2; }
+    [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "invalid port" >&2; exit 2; }
+    local suffix=""
+    [[ "$RUN_ID" == default ]] || suffix="-$RUN_ID"
+    CONTAINER_NAME="tester-env-otter-wiki$suffix"
+    PROJECT="tester-env-otter-wiki$suffix"
+    DATA_DIR="$SCRIPT_DIR/.tester-env/app-data$suffix"
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-otter-wiki:dev}"
+    HOST_UID="$(id -u)"
+    HOST_GID="$(id -g)"
+    [[ "$HOST_GID" != 0 ]] || { echo "host group must not be root" >&2; exit 2; }
+    export RUN_ID PORT CONTAINER_NAME DATA_DIR IMAGE_NAME HOST_UID HOST_GID
+}
+
+compose() {
+    docker compose -p "$PROJECT" -f "$SCRIPT_DIR/docker-compose.tester-env.yml" "$@"
+}
+
+write_settings() {
+    mkdir -p "$DATA_DIR"
+    cat > "$DATA_DIR/settings.cfg" <<EOF
+DEBUG = False
+SECRET_KEY = 'otter-wiki-tester-env-fixed-secret-key'
+SITE_NAME = 'Otter Wiki Tester Environment'
+REPOSITORY = '/app-data/repository'
+SQLALCHEMY_DATABASE_URI = 'sqlite:////app-data/db.sqlite'
+ADMIN_USER_EMAIL = '$ADMIN_EMAIL'
+READ_ACCESS = 'ANONYMOUS'
+WRITE_ACCESS = 'REGISTERED'
+ATTACHMENT_ACCESS = 'REGISTERED'
+AUTO_APPROVAL = True
+EMAIL_NEEDS_CONFIRMATION = False
+EOF
+}
+
+cmd_deploy() {
+    echo "==> Resetting prior run state"
+    compose down --remove-orphans || true
+    [[ ! -d "$DATA_DIR" ]] || compose run --rm --no-deps web true
+    rm -rf "$DATA_DIR"
+    write_settings
+    echo "==> Building editable source image $IMAGE_NAME"
+    compose build
+    echo "==> Starting on http://localhost:$PORT/"
+    compose up -d
+    for _ in {1..30}; do
+        if curl -fsS "http://localhost:$PORT/-/healthz" >/dev/null; then break; fi
+        sleep 1
+    done
+    curl -fsS "http://localhost:$PORT/-/healthz" >/dev/null
+    echo "==> Creating deterministic admin"
+    compose exec -T web sh -ec "FLASK_APP=otterwiki.server flask user create '$ADMIN_EMAIL' 'Tester Admin' --permissions=admin"
+    compose exec -T web python -c "from werkzeug.security import generate_password_hash; from otterwiki.server import app, db; from otterwiki.auth import SimpleAuth; exec(\"with app.app_context():\\n user = SimpleAuth.User.query.filter_by(email='$ADMIN_EMAIL').one()\\n user.password_hash = generate_password_hash('$ADMIN_PASSWORD')\\n db.session.commit()\")"
+    echo "==> Ready: http://localhost:$PORT/"
+}
+
+cmd_seed() {
+    echo "==> Seeding Northstar product handbook"
+    docker cp "$SCRIPT_DIR/tester-env-seed/." "$CONTAINER_NAME:/app-data/repository/"
+    compose exec -T web sh -ec "rm -f /app-data/repository/manifest.json && chown -R www-data:www-data /app-data/repository && git -c safe.directory=/app-data/repository -C /app-data/repository -c user.name='Tester Admin' -c user.email='$ADMIN_EMAIL' add -A && if ! git -c safe.directory=/app-data/repository -C /app-data/repository diff --cached --quiet; then GIT_AUTHOR_DATE='2025-01-15T10:00:00Z' GIT_COMMITTER_DATE='2025-01-15T10:00:00Z' git -c safe.directory=/app-data/repository -C /app-data/repository -c user.name='Tester Admin' -c user.email='$ADMIN_EMAIL' commit -m 'Seed Northstar product handbook'; fi"
+}
+
+cmd_verify() {
+    local url="http://localhost:$PORT"
+    echo "==> Verifying seeded wiki content"
+    curl -fsS "$url/" | grep -Fq 'Northstar Product Handbook'
+    curl -fsS "$url/Teams/Launch-Plan" | grep -Fq 'Q4 Launch Plan'
+    curl -fsS "$url/-/index" | grep -Fq 'Launch-Plan'
+    curl -fsS "$url/Teams/Launch-Plan/attachments" | grep -Fq 'release-checklist.txt'
+    echo "==> Seed verification passed: 3 pages, 1 attachment"
+}
+
+cmd_reset() {
+    echo "==> Resetting $CONTAINER_NAME"
+    compose down --remove-orphans || true
+    [[ ! -d "$DATA_DIR" ]] || compose run --rm --no-deps web true
+    rm -rf "$DATA_DIR"
+}
+
+cmd_stop() { compose stop; }
+cmd_status() { compose ps; }
+cmd_logs() { compose logs -f; }
+
+command="${1:-help}"
+shift || true
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --run-id) RUN_ID="$2"; shift 2 ;;
+        --port) PORT="$2"; shift 2 ;;
+        -h|--help) command=help; shift ;;
+        *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+configure
+case "$command" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    logs) cmd_logs ;;
+    help) usage ;;
+    *) echo "unknown command: $command" >&2; usage >&2; exit 2 ;;
+esac
