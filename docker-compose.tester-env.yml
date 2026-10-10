@@ -12,5 +12,7 @@ services:
       PUID: ${HOST_UID:-33}
       PGID: ${HOST_GID:-33}
     labels:
-      tester-env.app: otter-wiki
+      tester-env.project: ${TESTER_ENV_PROJECT:-tester-env}
+      tester-env.app: ${TESTER_ENV_APP:-otter-wiki}
+      tester-env.scenario: ${TESTER_ENV_SCENARIO:-manual}
       tester-env.run_id: ${RUN_ID:-default}
